@@ -187,3 +187,77 @@ cp ci/test.yml .github/workflows/test.yml
 This is an independent open-source tool. It is not affiliated with, endorsed by, or sponsored by MiniMax or OpenAI. All trademarks belong to their respective owners.
 
 Licensed under the MIT License — see [LICENSE](LICENSE).
+
+---
+
+## Process Watchdog
+
+`watchdog.py` is a standard-library-only supervisor for `gateway.py`. It probes `http://127.0.0.1:<port>/health` and, after a configurable number of consecutive failed checks, terminates leftover processes listening on that port and starts the gateway script again. It uses no third-party packages and opens no listening port of its own.
+
+### How it works
+
+- Probe: HTTP `GET http://127.0.0.1:<port>/health` with a timeout. A check passes only on HTTP `200`; non-200 responses, connection errors, and timeouts count as failures.
+- State machine: the first check runs immediately, and later checks are spaced by `--interval` seconds. A passing check resets the consecutive-failure counter to `0`. Reaching `--fails` consecutive failures runs one cleanup and start cycle, then resets the counter to `0`.
+- Cleanup: only processes **listening** on the target TCP port are selected, and the watchdog's own PID is always excluded. Non-listening connections (`ESTABLISHED`, `TIME_WAIT`, and so on) are ignored.
+  - Windows: parses `netstat -ano` lines in state `LISTENING` and runs `taskkill /F /PID <pid>`.
+  - POSIX (Linux, macOS, BSD): runs `lsof -nP -iTCP:<port> -sTCP:LISTEN -t` and sends `SIGTERM` via `os.kill`. `lsof` must be installed. If `lsof` is missing or exits with an unexpected status, the error is logged and the start step still runs.
+- Start: runs `[sys.executable, script_path]` with the working directory set to the script directory and `PORT` in the child environment set to the watchdog port. Standard input/output/error are detached (`DEVNULL` by default; `start_gateway()` also accepts `log_path`). On Windows it passes `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` creation flags. The bundled `gateway.py` reads `PORT` from its environment, so it binds the same port the watchdog probes. Custom scripts passed with `--script` must also honor `PORT`.
+
+### CLI flags and environment variables
+
+Precedence: CLI flags > environment variables > built-in defaults.
+
+| CLI flag | Environment variable | Default | Description |
+|---|---|---|---|
+| `--script PATH` | `WD_GATEWAY_SCRIPT` | `gateway.py` beside `watchdog.py` | Gateway script to start on restart |
+| `--port PORT` | `GWPORT` | `8787` | Port to probe and clean up; passed to the child as `PORT` (the watchdog default does not read `PORT` itself) |
+| `--interval SECONDS` | `WD_INTERVAL` | `60` | Seconds between checks (must be `> 0`) |
+| `--fails N` | `WD_FAILS` | `3` | Consecutive failures before restart (must be `>= 1`) |
+| `--timeout SECONDS` | `WD_TIMEOUT` | `4` | Health check timeout in seconds (must be `> 0`) |
+| `--once` | *(none)* | off | Run one health check and exit |
+| `-h`, `--help` | *(none)* | — | Print help and exit |
+
+Values outside the allowed ranges exit with status code `2`.
+
+### Usage
+
+Foreground daemon (Ctrl+C to stop, logs to the console):
+
+```sh
+python -B watchdog.py
+python -B watchdog.py --port 8787 --interval 60 --fails 3
+```
+
+Background daemon examples:
+
+```sh
+# Linux / macOS
+nohup python -B watchdog.py --port 8787 --interval 60 --fails 3 > watchdog.log 2>&1 &
+```
+
+```powershell
+# Windows PowerShell (hidden window)
+Start-Process -WindowStyle Hidden -FilePath python -ArgumentList '-B','watchdog.py' -WorkingDirectory (Get-Location)
+```
+
+### `--once` for cron / Task Scheduler
+
+`--once` runs a single health check and exits immediately. It never sleeps, loops, kills processes, or starts the gateway.
+
+- Exit code `0`: the health endpoint returned HTTP `200`.
+- Exit code `1`: the health endpoint failed (non-200, unreachable, timeout, or exception).
+
+Cron example (runs every minute):
+
+```cron
+* * * * * cd /path/to/repo && /usr/bin/python3 -B watchdog.py --once >> watchdog-once.log 2>&1
+```
+
+Use `--once` when cron, Task Scheduler, systemd timers, or a monitoring system handles scheduling and restart policy. Use the long-running daemon mode when you want the watchdog itself to restart the gateway automatically.
+
+### Safety boundaries and secret redaction
+
+- **Use a dedicated port.** The watchdog kills processes listening on `--port` / `GWPORT`. Only point it at a port dedicated to this gateway, never a port shared with other applications. Port-to-PID lookup followed by termination also has a small inherent race window if listeners change in between.
+- **Termination method.** Windows uses `taskkill /F` (forced). POSIX sends `SIGTERM` (graceful), not `SIGKILL`.
+- **Log redaction.** Log messages and exception strings go through `redact()`, which replaces values of environment variables whose names contain `API_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, or `PRIVATE_KEY` (length 4 or more) with `[REDACTED]`, and also masks `Bearer` tokens and `sk-` prefixed keys. Environment variable values are never printed. The gateway child inherits the environment normally, so `MINIMAX_API_KEY` still reaches `gateway.py`.
+- **Offline tests.** `tests/test_watchdog.py` uses mocks for network, process lookup, kill, and start operations and is already covered by the existing CI command `python -B -m unittest discover -s tests`.
