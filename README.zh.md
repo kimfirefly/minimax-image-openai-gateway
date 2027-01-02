@@ -187,3 +187,77 @@ cp ci/test.yml .github/workflows/test.yml
 本项目为独立开源工具，与 MiniMax 或 OpenAI 均无隶属、官方认可或赞助关系。相关商标归各自所有者所有。
 
 采用 MIT 许可证，详见 [LICENSE](LICENSE)。
+
+---
+
+## 进程守护（watchdog.py）
+
+`watchdog.py` 是为 `gateway.py` 配套的纯标准库守护进程。它周期性探测 `http://127.0.0.1:<端口>/health`；当连续探活失败达到阈值时，清理仍在监听该端口的残留进程并重新拉起网关脚本。它不依赖第三方库，自身也不监听任何端口。
+
+### 工作原理
+
+- **探活**：向 `http://127.0.0.1:<port>/health` 发送带超时的 HTTP `GET`。只有返回 HTTP `200` 才算健康；非 200、连接拒绝、超时或抛异常都计为失败。
+- **计数与状态机**：启动后立即做第 1 次探测，之后每次间隔 `--interval` 秒。任意一次成功都会把连续失败计数清零；连续失败达到 `--fails` 次时执行一次「清理监听进程 + 启动网关」，随后计数重置为 `0` 并重新累计。
+- **清理逻辑**：只选中正在监听目标 TCP 端口的进程，并且始终排除 watchdog 自身的进程号。非监听状态的连接（如 `ESTABLISHED`、`TIME_WAIT`）一律忽略。
+  - Windows：解析 `netstat -ano` 输出中状态为 `LISTENING` 的行，执行 `taskkill` 强制结束对应 PID。
+  - POSIX（Linux、macOS、BSD）：执行 `lsof -nP` 加监听过滤参数查找监听 PID，再用 `os.kill` 发送 `SIGTERM`。机器上需要安装 `lsof`；若 `lsof` 缺失或退出码异常，错误会写入日志（已脱敏），随后的启动步骤仍会执行。
+- **启动子进程**：执行命令列表 `[sys.executable, script_path]`，即当前 Python 解释器加脚本路径，不依赖 `pyw` 或固定启动器。子进程工作目录为脚本所在目录，环境变量 `PORT` 被设为 watchdog 端口；标准输入输出默认重定向到空设备（Python API 调用 `start_gateway` 时可传 `log_path` 指定日志文件）。Windows 下子进程带有 `DETACHED_PROCESS`、`CREATE_NEW_PROCESS_GROUP`、`CREATE_NO_WINDOW` 标志。仓内 `gateway.py` 会读取 `PORT` 环境变量，因此绑定端口与探活端口一致；用 `--script` 指定其他脚本时，该脚本也需要支持读取 `PORT`。
+
+### 命令行参数与环境变量
+
+优先级：CLI 参数高于环境变量，环境变量高于默认值。
+
+| CLI 参数 | 环境变量 | 默认值 | 说明 |
+|---|---|---|---|
+| `--script PATH` | `WD_GATEWAY_SCRIPT` | `watchdog.py` 同目录的 `gateway.py` | 重启时启动的网关脚本路径 |
+| `--port PORT` | `GWPORT` | `8787` | 探活和清理的目标端口；同时作为 `PORT` 传给子进程（watchdog 默认值不读 `PORT` 环境变量） |
+| `--interval SECONDS` | `WD_INTERVAL` | `60` | 探活间隔秒数（须大于 0） |
+| `--fails N` | `WD_FAILS` | `3` | 触发重启的连续失败次数（须不小于 1） |
+| `--timeout SECONDS` | `WD_TIMEOUT` | `4` | 单次探活超时秒数（须大于 0） |
+| `--once` | 无 | 关闭 | 只做一次探活并退出 |
+| `-h`、`--help` | 无 | — | 打印帮助并退出 |
+
+端口不在 `1..65535` 或数值参数不满足上述范围时，程序以退出码 `2` 退出。
+
+### 使用方式
+
+前台常驻（按 Ctrl+C 停止，日志打印到控制台）：
+
+```sh
+python -B watchdog.py
+python -B watchdog.py --port 8787 --interval 60 --fails 3
+```
+
+后台常驻示例：
+
+```sh
+# Linux / macOS
+nohup python -B watchdog.py --port 8787 --interval 60 --fails 3 > watchdog.log 2>&1 &
+```
+
+```powershell
+# Windows PowerShell（隐藏窗口运行）
+Start-Process -WindowStyle Hidden -FilePath python -ArgumentList '-B','watchdog.py' -WorkingDirectory (Get-Location)
+```
+
+### 用于 cron / 计划任务的 `--once` 模式
+
+`--once` 只执行一次健康检查并立即退出，不睡眠、不循环、不杀进程、不启动网关。
+
+- 退出码 `0`：健康检查返回 HTTP `200`。
+- 退出码 `1`：健康检查失败（非 200、连不上、超时或异常）。
+
+cron 示例（每分钟一次，由外部调度器决定告警或处理策略）：
+
+```cron
+* * * * * cd /path/to/repo && /usr/bin/python3 -B watchdog.py --once >> watchdog-once.log 2>&1
+```
+
+如果希望由 cron、Windows 任务计划程序或监控系统接管调度与告警，使用 `--once`；如果希望由守护进程自动完成清理和重启，使用常驻模式。
+
+### 安全边界与日志脱敏
+
+- **端口必须专用。** 守护进程会结束占用 `--port` / `GWPORT` 监听端口的进程，请务必确认该端口只给本网关使用，不要指向共享端口或其他业务端口。先查 PID 再结束进程之间也存在极短的端口变化时间窗口。
+- **结束方式差异。** Windows 使用 `taskkill /F` 强制结束；POSIX 发送 `SIGTERM` 优雅终止信号，不发送 `SIGKILL`。
+- **不输出密钥明文。** 日志与异常文本都会经过 `redact()` 处理：环境变量名含 `API_KEY`、`SECRET`、`TOKEN`、`PASSWORD`、`PRIVATE_KEY` 且值长度不少于 4 个字符的值会被替换为 `[REDACTED]`，同时也会遮蔽 `Bearer` 令牌和 `sk-` 开头的密钥串。watchdog 从不打印环境变量的值；子进程正常继承环境变量，因此 `MINIMAX_API_KEY` 仍能正常传给 `gateway.py`。
+- **离线单测。** `tests/test_watchdog.py` 对网络、进程查询、杀进程和启动全部使用 mock，现有 CI 命令 `python -B -m unittest discover -s tests` 会自动运行它。
